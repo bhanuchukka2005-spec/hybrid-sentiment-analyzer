@@ -1,0 +1,7 @@
+txt
+streamlit
+nltk
+textblob
+pandas
+matplotlib
+scikit-learn

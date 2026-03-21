@@ -5,11 +5,6 @@ from textblob import TextBlob
 from nltk.sentiment.vader import SentimentIntensityAnalyzer
 import pandas as pd
 import matplotlib.pyplot as plt
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
 
 # ---------------------- VADER DOWNLOAD ----------------------
 def ensure_vader():
@@ -113,7 +108,6 @@ def enhanced_textblob_score(text):
     text = preprocess_text(text)
     tb = TextBlob(text)
     subj = tb.sentiment.subjectivity
-
     sentences = list(tb.sentences)
     if not sentences:
         return tb.sentiment.polarity
@@ -127,26 +121,29 @@ def enhanced_textblob_score(text):
         polarity_sum = 0.0
         negation_window = 0
 
+        # Apply phrase deltas once per sentence (not per token)
+        for phrase, delta in CUSTOM_NEG_PHRASES.items():
+            if phrase in s_text:
+                polarity_sum += delta
+
         for i, w in enumerate(tokens):
             token_polarity = 0.0
+
+            # Start negation window BEFORE computing polarity so the
+            # word immediately following the negation is also flipped
+            if w in NEGATIONS:
+                negation_window = 3  # window size can be tuned
 
             # Base polarity from lexicons
             if w in CUSTOM_POS:
                 token_polarity += 0.08
             if w in CUSTOM_NEG:
                 token_polarity -= 0.10
-            for phrase, delta in CUSTOM_NEG_PHRASES.items():
-                if phrase in s_text:
-                    token_polarity += delta
 
             # Flip polarity if within negation window
             if negation_window > 0:
                 token_polarity = -token_polarity
                 negation_window -= 1
-            
-            # Start negation window if token is negation
-            if w in NEGATIONS:
-                negation_window = 3  # window size can be tuned
 
             polarity_sum += token_polarity
 
@@ -167,7 +164,7 @@ def enhanced_textblob_score(text):
         s_score *= (1 + (subj - 0.6) * 0.15)
 
     s_score = max(-1, min(1, s_score))
-    return s_score
+    return s_score, subj
 
 # ---------------------- VADER and lexicon scores unchanged ----------------------
 def vader_score(text):
@@ -201,7 +198,7 @@ def ensemble_score(text, supervised_pipe=None, weights=None):
             return 0.0, 0.0
 
     v = vader_score(text)
-    tb = enhanced_textblob_score(text)
+    tb, subj = enhanced_textblob_score(text)
     lx = lexicon_score(text)
 
     if weights is None:
@@ -216,24 +213,24 @@ def ensemble_score(text, supervised_pipe=None, weights=None):
 
             ml_score = pos_p - neg_p
             final = 0.6 * ml_score + 0.25 * v + 0.10 * tb + 0.05 * lx
-        except:
+        except (ValueError, IndexError, AttributeError):
             final = weights["vader"] * v + weights["textblob"] * tb + weights["lexicon"] * lx
     else:
         final = weights["vader"] * v + weights["textblob"] * tb + weights["lexicon"] * lx
 
     # Negation with positive words decrease adjustment
     if any(n in text_l for n in NEGATIONS) and any(p in text_l for p in ["good","great","love","like"]):
-        final -= -0.25
+        final -= 0.25
 
     final = max(-1, min(1, final))
-    subj = TextBlob(text).sentiment.subjectivity
     return final, subj
 
 def score_to_label(score, sensitive=True, pos_thresh=0.15, neg_thresh=-0.15):
+    # sensitive=True lowers the bar for positive/negative classification
     margin = 0.05 if sensitive else 0
-    if score >= pos_thresh + margin:
+    if score >= pos_thresh - margin:
         return "Positive"
-    if score <= neg_thresh - margin:
+    if score <= neg_thresh + margin:
         return "Negative"
     return "Neutral"
 
@@ -332,9 +329,19 @@ if uploaded:
             neg_thresh = -0.15
             sensitive_mode = True
 
-            results = df["feedback"].astype(str).apply(lambda t: ensemble_score(t, weights=weights))
-            df["score"] = results.apply(lambda x: x[0])
-            df["subjectivity"] = results.apply(lambda x: x[1])
+            progress = st.progress(0, text="Analysing feedback...")
+            total = len(df)
+            scores, subjs = [], []
+            for i, text in enumerate(df["feedback"].astype(str)):
+                s, sub = ensemble_score(text, weights=weights)
+                scores.append(s)
+                subjs.append(sub)
+                if i % max(1, total // 100) == 0:
+                    progress.progress((i + 1) / total, text=f"Analysing row {i+1} of {total}…")
+            progress.empty()
+
+            df["score"] = scores
+            df["subjectivity"] = subjs
             df["sentiment"] = df["score"].apply(
                 lambda s: score_to_label(s, sensitive=sensitive_mode, pos_thresh=pos_thresh, neg_thresh=neg_thresh)
             )
